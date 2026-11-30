@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: quay.io/stackstate/pvc-resizer
+  GOLANGCI_LINT_VERSION: 2.15.0
+  GOLANGCI_LINT_SHA256: 9b7fe6a6bf6334b98decf8d86b11415ea7889afdabdd1959fdce23af2a9ebcea
+
+jobs:
+  go:
+    name: Go vet, golangci-lint and unit tests (race)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install golangci-lint with checksum verification
+        run: |
+          set -euo pipefail
+          archive="golangci-lint-${GOLANGCI_LINT_VERSION}-linux-amd64.tar.gz"
+          curl -sSfL -o "${RUNNER_TEMP}/${archive}" \
+            "https://github.com/golangci/golangci-lint/releases/download/v${GOLANGCI_LINT_VERSION}/${archive}"
+          echo "${GOLANGCI_LINT_SHA256}  ${RUNNER_TEMP}/${archive}" | sha256sum --check --strict
+          tar -xzf "${RUNNER_TEMP}/${archive}" -C "${RUNNER_TEMP}" --strip-components=1 \
+            "golangci-lint-${GOLANGCI_LINT_VERSION}-linux-amd64/golangci-lint"
+          install -m 0755 "${RUNNER_TEMP}/golangci-lint" /usr/local/bin/golangci-lint
+      - name: go vet
+        run: go vet ./...
+      - name: golangci-lint
+        run: golangci-lint run
+      - name: go test -race
+        run: go test -race ./...
+
+  image:
+    name: Image build, Trivy vulnerability and secret scan, and publish to quay.io
+    runs-on: ubuntu-latest
+    needs: go
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compute tags and publish decision
+        id: meta
+        env:
+          QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
+          QUAY_PASSWORD: ${{ secrets.QUAY_PASSWORD }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.head_ref || github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          branch="$(printf '%s' "${REF_NAME}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_.-]+/-/g; s/^[-.]+//; s/[-.]+$//' | cut -c1-100)"
+          short="${SHA:0:7}"
+          publish=false
+          if [ "${EVENT_NAME}" = "push" ] && [ -n "${QUAY_USERNAME}" ] && [ -n "${QUAY_PASSWORD}" ]; then
+            publish=true
+          fi
+          {
+            echo "short=${short}"
+            echo "branch=${branch}"
+            echo "publish=${publish}"
+          } >> "${GITHUB_OUTPUT}"
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build image
+        env:
+          SHORT: ${{ steps.meta.outputs.short }}
+        run: |
+          docker buildx build --load --build-arg "VERSION=sha-${SHORT}" --tag pvc-resizer:scan .
+      - name: Smoke test image
+        run: docker run --rm pvc-resizer:scan version
+      - name: Set up Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: v0.76.2
+      - name: Trivy vulnerability scan
+        run: |
+          trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 pvc-resizer:scan
+      - name: Trivy secret scan
+        run: |
+          trivy image --scanners secret --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL --exit-code 1 pvc-resizer:scan
+      - name: Log in to quay.io
+        if: steps.meta.outputs.publish == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_PASSWORD }}
+      - name: Push image to quay.io
+        if: steps.meta.outputs.publish == 'true'
+        env:
+          SHORT: ${{ steps.meta.outputs.short }}
+          BRANCH: ${{ steps.meta.outputs.branch }}
+        run: |
+          set -euo pipefail
+          docker tag pvc-resizer:scan "${IMAGE}:sha-${SHORT}"
+          docker push "${IMAGE}:sha-${SHORT}"
+          if [ -n "${BRANCH}" ]; then
+            docker tag pvc-resizer:scan "${IMAGE}:${BRANCH}"
+            docker push "${IMAGE}:${BRANCH}"
+          fi
