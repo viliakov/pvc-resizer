@@ -12,7 +12,7 @@ Proof of concept.
 |---|---|
 | Target loading, live snapshot, planner, pre-flight, events | implemented |
 | `resize --dry-run` | implemented; exits 1 when changes are planned |
-| `resize` executor (expand, await, restart, orphan delete) | not implemented; exits with "executor not implemented" when changes are planned |
+| `resize` executor (Lease, expand, await, pod restart, orphan delete) | implemented |
 | StorageClass expansion check | placeholder, always `Unknown` |
 | `controller` | not implemented |
 
@@ -43,7 +43,44 @@ In-cluster config is used when available; otherwise the standard kubeconfig rule
 | `DRY_RUN` | `--dry-run` | plan only |
 | `STORAGECLASS_CHECK` | `--storageclass-check` | enable the StorageClass check (placeholder) |
 | `FS_RESTART_AFTER` | `--fs-restart-after` | seconds (or a Go duration) before a pod with a pending filesystem resize is restarted |
+| `POD_NAME` | | Lease holder identity; defaults to the hostname |
 | `DEADLINE` | `--deadline` | seconds (or a Go duration); 30s is reserved as margin |
+
+## Execution
+
+`resize` first takes the Lease `pvc-resizer` (holder `POD_NAME`, falling back to the hostname), waits for it if another run holds it, and renews it while running. Losing the Lease cancels the run. Dry run takes it too.
+
+Per StatefulSet, in order, stopping at the first error:
+
+1. Annotate the StatefulSet (`phase=Expanding`, `desired`, `run-id`); skipped if it is absent.
+2. Patch each PVC below the desired size, then wait for it: capacity reached and no pending resize condition, or a pod restart is needed, or no pod mounts it.
+3. Restart pods whose filesystem resize is still pending after `FS_RESTART_AFTER`, highest ordinal first, one at a time, each until Ready.
+4. Orphan-delete the StatefulSet when the template changed, with UID and resourceVersion preconditions.
+
+Rollback mode only does step 4 and never patches PVCs.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | done, or nothing to do |
+| 1 | pre-flight failure, dry run with planned changes, resize failure, rate limit (`VolumeModificationRateExceeded`, retry after `requested-at` + 6h), interruption by SIGTERM or deadline ("interrupted; re-run helm upgrade to resume"), Lease lost |
+| 2 | invalid configuration |
+
+### Events
+
+Written to `events.k8s.io/v1` on exit, also when interrupted.
+
+| Reason | Type | On |
+|---|---|---|
+| `VolumeResized` | Normal | PVC, old to new size |
+| `PodRestartedForResize` | Normal | Pod |
+| `StatefulSetOrphaned` | Normal | StatefulSet |
+| `VolumeResizeFailed` | Warning | PVC or StatefulSet |
+| `VolumeResizeRateLimited` | Warning | PVC |
+| `VolumeResizePlanned`, `PreflightFailed` and planner findings | Normal / Warning | dry run and pre-flight |
+
+A one-line summary per StatefulSet goes to stdout: `statefulset/<name> expanded=<n> restarted=<n> recreated=<bool>`.
 
 ## Target contract
 

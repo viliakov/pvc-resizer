@@ -3,11 +3,11 @@ package preflight
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/viliakov/pvc-resizer/internal/execute"
 	"github.com/viliakov/pvc-resizer/internal/live"
 	"github.com/viliakov/pvc-resizer/internal/plan"
 	"github.com/viliakov/pvc-resizer/internal/storageclass"
@@ -19,8 +19,6 @@ const (
 	ReasonRateLimited   = "VolumeResizeRateLimited"
 	ReasonNotExpandable = "StorageClassNotExpandable"
 )
-
-var rateLimit = regexp.MustCompile(`VolumeModificationRateExceeded|6 hours`)
 
 func Check(ctx context.Context, p plan.Plan, ts []target.Target, ls live.State, sc storageclass.Checker) ([]plan.Finding, error) {
 	failures := append([]plan.Finding(nil), p.Failures...)
@@ -85,7 +83,7 @@ func scName(pvc *corev1.PersistentVolumeClaim, fromTarget *string) string {
 
 func rateLimitMessage(pvc *corev1.PersistentVolumeClaim) string {
 	for _, c := range pvc.Status.Conditions {
-		if c.Type == corev1.PersistentVolumeClaimControllerResizeError && rateLimit.MatchString(c.Message) {
+		if c.Type == corev1.PersistentVolumeClaimControllerResizeError && execute.IsRateLimit(c.Message) {
 			return strings.TrimSpace(c.Message)
 		}
 	}

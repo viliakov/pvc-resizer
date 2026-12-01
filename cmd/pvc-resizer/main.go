@@ -137,23 +137,35 @@ func runResize(args []string) int {
 		checker = storageclass.APIChecker{Client: client, Log: log}
 	}
 
+	rec := events.NewK8s(client, clock.Real{}, log)
+	podName := os.Getenv("POD_NAME")
+	if podName == "" {
+		podName, _ = os.Hostname()
+	}
 	cfg := app.Config{
 		Namespace: *ns, ReleaseRevision: revision, Mode: m, DryRun: *dryRun,
-		StorageClassCheck: *scCheck, FSRestartAfter: fsRestart, Deadline: deadline,
+		StorageClassCheck: *scCheck, FSRestartAfter: fsRestart, Deadline: deadline, PodName: podName,
 	}
+	var rl *execute.ErrRateLimited
 	err = app.Resize(ctx, cfg, app.Deps{
 		Client:   client,
 		Targets:  target.ConfigMapSource{Client: client},
 		Planner:  plan.Default{},
 		Checker:  checker,
-		Executor: execute.Stub{},
-		Recorder: events.NewK8s(client, clock.Real{}, log),
+		Executor: &execute.K8s{Client: client, Clock: clock.Real{}, FSRestartAfter: fsRestart, Recorder: rec, Log: log},
+		Recorder: rec,
 		Out:      os.Stdout,
 		Log:      log,
 	})
 	switch {
 	case err == nil:
 		return 0
+	case errors.Is(err, app.ErrInterrupted):
+		log.Error("interrupted", "error", err)
+		return 1
+	case errors.As(err, &rl):
+		log.Error("volume modification rate limited", "pvc", rl.PVC, "retryAfter", rl.RetryAfter, "error", err)
+		return 1
 	case errors.Is(err, app.ErrChangesPlanned):
 		log.Warn("dry run: volume changes are planned")
 		return 1

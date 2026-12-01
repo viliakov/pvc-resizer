@@ -14,6 +14,7 @@ import (
 
 	"github.com/viliakov/pvc-resizer/internal/events"
 	"github.com/viliakov/pvc-resizer/internal/execute"
+	"github.com/viliakov/pvc-resizer/internal/lease"
 	"github.com/viliakov/pvc-resizer/internal/live"
 	"github.com/viliakov/pvc-resizer/internal/plan"
 	"github.com/viliakov/pvc-resizer/internal/preflight"
@@ -34,11 +35,22 @@ type Config struct {
 	StorageClassCheck bool
 	FSRestartAfter    time.Duration
 	Deadline          time.Duration
+	PodName           string
 }
 
 var (
 	ErrPreflight      = errors.New("pre-flight failed")
 	ErrChangesPlanned = errors.New("dry run: changes are planned")
+	ErrInterrupted    = errors.New("interrupted; re-run helm upgrade to resume")
+	ErrRollbackExpand = errors.New("rollback plan contains a PVC expansion")
+)
+
+const (
+	ReasonResized     = "VolumeResized"
+	ReasonResizeFail  = "VolumeResizeFailed"
+	ReasonRateLimited = "VolumeResizeRateLimited"
+	flushTimeout      = 10 * time.Second
+	maxRestarts       = 3
 )
 
 type Deps struct {
@@ -50,11 +62,38 @@ type Deps struct {
 	Recorder events.Recorder
 	Out      io.Writer
 	Log      *slog.Logger
+	Lease    lease.Options
 }
 
-func Resize(ctx context.Context, cfg Config, d Deps) error {
-	defer d.Recorder.Flush()
+func Resize(ctx context.Context, cfg Config, d Deps) (err error) {
+	holder := cfg.PodName
+	if holder == "" {
+		holder = lease.DefaultName
+	}
+	held, runCtx, err := lease.Acquire(ctx, d.Client, cfg.Namespace, holder, d.Lease)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ErrInterrupted
+		}
+		return err
+	}
+	defer held.Release()
+	defer func() {
+		fc, cancel := context.WithTimeout(context.Background(), flushTimeout)
+		defer cancel()
+		d.Recorder.Flush(fc)
+	}()
+	err = resize(runCtx, cfg, d)
+	if err != nil && runCtx.Err() != nil {
+		if cause := context.Cause(runCtx); errors.Is(cause, lease.ErrLost) {
+			return cause
+		}
+		return ErrInterrupted
+	}
+	return err
+}
 
+func resize(ctx context.Context, cfg Config, d Deps) error {
 	targets, err := d.Targets.Load(ctx, cfg.Namespace, cfg.ReleaseRevision)
 	if err != nil {
 		return err
@@ -73,6 +112,13 @@ func Resize(ctx context.Context, cfg Config, d Deps) error {
 	failures, err := preflight.Check(ctx, p, targets, ls, d.Checker)
 	if err != nil {
 		return err
+	}
+	if cfg.Mode == plan.ModeRollback {
+		for _, it := range p.Items {
+			if len(it.Expand) > 0 {
+				return fmt.Errorf("%w: statefulset/%s", ErrRollbackExpand, it.StatefulSet)
+			}
+		}
 	}
 	printPlan(d.Out, cfg, p, failures)
 	if len(failures) > 0 {
@@ -99,10 +145,16 @@ func Resize(ctx context.Context, cfg Config, d Deps) error {
 		return nil
 	}
 
-	if p.HasChanges() {
-		return execute.ErrNotImplemented
+	if !p.HasChanges() {
+		d.Log.Info("no volume changes needed")
+		return nil
 	}
-	d.Log.Info("no volume changes needed")
+	runID := newRunID()
+	for _, it := range p.Items {
+		if err := runItem(ctx, cfg, d, it, targets, ls, runID); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

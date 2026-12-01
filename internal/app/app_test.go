@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"testing"
+	"time"
 
 	"k8s.io/client-go/kubernetes/fake"
 
@@ -30,13 +31,13 @@ func setup(desired string, rev string) (*fake.Clientset, app.Deps, *events.Fake,
 	out := &bytes.Buffer{}
 	return c, app.Deps{
 		Client: c, Targets: target.ConfigMapSource{Client: c}, Planner: plan.Default{},
-		Checker: storageclass.NoopChecker{}, Executor: execute.Stub{}, Recorder: rec, Out: out,
+		Checker: storageclass.NoopChecker{}, Executor: &execute.K8s{Client: c, Clock: clock.NewFake(clock.Real{}.Now()), Poll: time.Millisecond, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, Recorder: rec, Out: out,
 		Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}, rec, out
 }
 
 func cfg(mode plan.Mode, dry bool) app.Config {
-	return app.Config{Namespace: NS, ReleaseRevision: 7, Mode: mode, DryRun: dry}
+	return app.Config{Namespace: NS, ReleaseRevision: 7, Mode: mode, DryRun: dry, PodName: "job-1"}
 }
 
 func TestResize(t *testing.T) {
@@ -61,16 +62,6 @@ func TestResize(t *testing.T) {
 		_, d, _, _ := setup("50Gi", "7")
 		if err := app.Resize(ctx, cfg(plan.ModeUpgrade, true), d); err != nil {
 			t.Fatal(err)
-		}
-	})
-	t.Run("non-dry run with changes reports executor not implemented", func(t *testing.T) {
-		_, d, rec, _ := setup("60Gi", "7")
-		err := app.Resize(ctx, cfg(plan.ModeUpgrade, false), d)
-		if !errors.Is(err, execute.ErrNotImplemented) {
-			t.Fatalf("err = %v", err)
-		}
-		if rec.Flushes != 1 {
-			t.Errorf("flushes = %d", rec.Flushes)
 		}
 	})
 	t.Run("non-dry run without changes succeeds", func(t *testing.T) {
@@ -99,7 +90,7 @@ func TestResize(t *testing.T) {
 			t.Errorf("events: %+v flushes %d", rec.Events, rec.Flushes)
 		}
 		for _, a := range c.Actions() {
-			if a.GetVerb() != "get" && a.GetVerb() != "list" {
+			if a.GetVerb() != "get" && a.GetVerb() != "list" && a.GetResource().Resource != "leases" {
 				t.Errorf("write action %s %s", a.GetVerb(), a.GetResource().Resource)
 			}
 		}
@@ -107,6 +98,7 @@ func TestResize(t *testing.T) {
 }
 
 func TestK8sRecorderWritesOnFlush(t *testing.T) {
+	ctx := context.Background()
 	c := fake.NewSimpleClientset()
 	r := events.NewK8s(c, clock.NewFake(clock.Real{}.Now()), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	r.Normal(events.PVCRef(NS, "p"), "VolumeResized", "ok")
@@ -114,11 +106,11 @@ func TestK8sRecorderWritesOnFlush(t *testing.T) {
 	if len(c.Actions()) != 0 {
 		t.Fatal("events must be buffered until Flush")
 	}
-	r.Flush()
+	r.Flush(ctx)
 	if len(c.Actions()) != 2 {
 		t.Fatalf("actions = %d", len(c.Actions()))
 	}
-	r.Flush()
+	r.Flush(ctx)
 	if len(c.Actions()) != 2 {
 		t.Fatal("second flush must be empty")
 	}

@@ -19,7 +19,7 @@ const controllerName = "pvc-resizer"
 type Recorder interface {
 	Normal(obj corev1.ObjectReference, reason, msg string)
 	Warning(obj corev1.ObjectReference, reason, msg string)
-	Flush()
+	Flush(ctx context.Context)
 }
 
 func StatefulSetRef(ns, name string) corev1.ObjectReference {
@@ -68,7 +68,7 @@ func (k *K8s) Warning(obj corev1.ObjectReference, reason, msg string) {
 	k.add(obj, corev1.EventTypeWarning, reason, msg)
 }
 
-func (k *K8s) Flush() {
+func (k *K8s) Flush(ctx context.Context) {
 	k.mu.Lock()
 	buf := k.buf
 	k.buf = nil
@@ -85,7 +85,7 @@ func (k *K8s) Flush() {
 			Note:                p.msg,
 			Type:                p.typ,
 		}
-		_, err := k.client.EventsV1().Events(p.obj.Namespace).Create(context.Background(), ev, metav1.CreateOptions{})
+		_, err := k.client.EventsV1().Events(p.obj.Namespace).Create(ctx, ev, metav1.CreateOptions{})
 		if err != nil {
 			k.log.Error("failed to create event", "reason", p.reason, "name", p.obj.Name, "error", err)
 		}
