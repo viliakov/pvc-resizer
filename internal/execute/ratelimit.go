@@ -8,7 +8,8 @@ import (
 
 const RetryWindow = 6 * time.Hour
 
-var rateLimit = regexp.MustCompile(`VolumeModificationRateExceeded|6 hours`)
+// EBS reports the per-volume modification cooldown as an OPTIMIZING-state rejection on sandbox-main (ebs-csi 1.47), not as VolumeModificationRateExceeded.
+var rateLimit = regexp.MustCompile(`VolumeModificationRateExceeded|6 hours|in OPTIMIZING state, cannot currently modify`)
 
 func IsRateLimit(msg string) bool { return rateLimit.MatchString(msg) }
 
