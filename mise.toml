@@ -1,4 +1,4 @@
 [tools]
-go = "1.26.4"
+go = "1.26.11"
 golangci-lint = "2.15.0"
 zizmor = "1.33.1"

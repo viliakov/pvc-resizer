@@ -1,4 +1,4 @@
-FROM registry.suse.com/bci/golang:1.26.4@sha256:ecc1daa80df30a631d1e57ae512b9b2e2d99dcf8a8f77b8dadbbf8f73aa7852f AS build
+FROM registry.suse.com/bci/golang:1.26.11@sha256:cb121a8ecf69f958a880836a5a163a91db3afb5c8c42976b8aa69bbefc5b5108 AS build
 ARG VERSION=dev
 WORKDIR /src
 COPY go.mod go.sum ./
